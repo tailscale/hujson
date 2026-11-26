@@ -515,6 +515,15 @@ BlockComment
 	// key comment
 	"key": "value",
 }`,
+}, {
+	in:   "null//",
+	want: "null //",
+}, {
+	in:   "{} // end",
+	want: "{} // end",
+}, {
+	in:   "{}\n// line1\n// line2",
+	want: "{}\n// line1\n// line2",
 }}
 
 func TestFormat(t *testing.T) {

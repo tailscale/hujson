@@ -548,7 +548,7 @@ var (
 
 // Extra is the raw bytes for whitespace and comments.
 // Whitespace per RFC 8259, section 2 are permitted.
-// Line comments that start with "//" and end with "\n" are permitted.
+// Line comments that start with "//" and end with "\n" (or EOF) are permitted.
 // Block comments that start with "/*" and end with "*/" are permitted.
 type Extra []byte
 
