@@ -62,10 +62,35 @@ var testdata = []struct {
 }, {
 	in: "null//",
 	want: Value{
+		Value:      Literal("null"),
+		EndOffset:  4,
+		AfterExtra: Extra("//"),
+	},
+	wantMin: "null",
+	wantStd: "null  ",
+}, {
+	in: "{} // end",
+	want: Value{
+		Value:      &Object{},
+		EndOffset:  2,
+		AfterExtra: Extra(" // end"),
+	},
+	wantMin: "{}",
+	wantStd: "{}       ",
+}, {
+	in: "null//\xde\xad\xbe\xef",
+	want: Value{
 		Value:     Literal("null"),
 		EndOffset: 4,
 	},
-	wantErr: fmt.Errorf("hujson: line 1, column 5: %w", fmt.Errorf("parsing comment: %w", io.ErrUnexpectedEOF)),
+	wantErr: fmt.Errorf("hujson: line 1, column 5: %w", errors.New("invalid UTF-8 in comment")),
+}, {
+	in: "//",
+	want: Value{
+		BeforeExtra: Extra("//"),
+		StartOffset: 2,
+	},
+	wantErr: fmt.Errorf("hujson: line 1, column 3: %w", fmt.Errorf("parsing value: %w", io.ErrUnexpectedEOF)),
 }, {
 	in: "null//\n",
 	want: Value{
