@@ -184,6 +184,10 @@ func (v *Value) patchRemoveOrReplace(i int, op patchOperation) error {
 		return fmt.Errorf("hujson: patch operation %d: %v", i, err)
 	}
 	if s.parent == nil {
+		if op.op == "replace" {
+			*v = op.value
+			return nil
+		}
 		return fmt.Errorf("hujson: patch operation %d: cannot %s root value", i, op.op)
 	}
 	switch op.op {
