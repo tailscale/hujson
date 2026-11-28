@@ -141,6 +141,25 @@ var testdataPatch = []struct {
 	patch: `[{ "op": "add", "path": "", "value": "goodbye" }]`,
 	want:  `"goodbye"`,
 }, {
+	in:    `"hello"`,
+	patch: `[{ "op": "replace", "path": "", "value": "goodbye" }]`,
+	want:  `"goodbye"`,
+}, {
+	in:    `{"enabled":false}`,
+	patch: `[{ "op": "replace", "path": "", "value": {"enabled":true} }]`,
+	want:  `{"enabled":true}`,
+}, {
+	in: `{"a":1}`,
+	patch: `[
+		{ "op": "replace", "path": "", "value": [1,2] },
+		{ "op": "replace", "path": "/1", "value": 3 }
+	]`,
+	want: `[1,3]`,
+}, {
+	in:    `[1,2]`,
+	patch: `[{ "op": "replace", "path": "", "value": null }]`,
+	want:  `null`,
+}, {
 	in:      `"hello"`,
 	patch:   `[{ "op": "remove", "path": "" }]`,
 	wantErr: errors.New(`hujson: patch operation 0: cannot remove root value`),
@@ -552,6 +571,7 @@ func TestPatchCommentsAfterValueColon(t *testing.T) {
 		{"array replace", `[0]`, "replace", "/0", `[42]`},
 		{"object replace", `{"item":0}`, "replace", "/item", `{"item":42}`},
 		{"root add", `null`, "add", "", `42`},
+		{"root replace", `null`, "replace", "", `42`},
 	} {
 		for _, comment := range []string{"/* after colon */", "\n// after colon\n"} {
 			t.Run(tt.name+comment, func(t *testing.T) {
