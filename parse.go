@@ -19,10 +19,16 @@ func lineColumn(b []byte, n int) (line, column int) {
 	return line, column
 }
 
+// maxNestingDepth is the maximum nesting depth of JSON objects and arrays
+// permitted by Parse, Find, and Patch.
+const maxNestingDepth = 1000
+
+var errMaxDepth = errors.New("exceeded max depth")
+
 // Parse parses a HuJSON value as a Value.
 // Extra and Literal values in v will alias the provided input buffer.
 func Parse(b []byte) (Value, error) {
-	v, n, err := parseNext(0, b)
+	v, n, err := parseNext(0, 0, b)
 	if err == nil && n < len(b) {
 		err = newInvalidCharacterError(b[n:], "after top-level value")
 	}
@@ -35,7 +41,7 @@ func Parse(b []byte) (Value, error) {
 }
 
 // parseNext parses the next value with surrounding whitespace and comments.
-func parseNext(n int, b []byte) (v Value, _ int, err error) {
+func parseNext(n, depth int, b []byte) (v Value, _ int, err error) {
 	n0 := n
 
 	// Consume leading whitespace and comments.
@@ -48,7 +54,7 @@ func parseNext(n int, b []byte) (v Value, _ int, err error) {
 
 	// Parse the next value.
 	v.StartOffset = n
-	if v.Value, n, err = parseNextTrimmed(n, b); err != nil {
+	if v.Value, n, err = parseNextTrimmed(n, depth, b); err != nil {
 		return v, n, err
 	}
 	v.EndOffset = n
@@ -70,13 +76,16 @@ var (
 )
 
 // parseNextTrimmed parses the next value without surrounding whitespace and comments.
-func parseNextTrimmed(n int, b []byte) (ValueTrimmed, int, error) {
+func parseNextTrimmed(n, depth int, b []byte) (ValueTrimmed, int, error) {
 	if len(b) == n {
 		return nil, n, fmt.Errorf("parsing value: %w", io.ErrUnexpectedEOF)
 	}
 	switch b[n] {
 	// Parse objects.
 	case '{':
+		if depth >= maxNestingDepth {
+			return nil, n, errMaxDepth
+		}
 		n++
 		var obj Object
 		for {
@@ -84,7 +93,7 @@ func parseNextTrimmed(n int, b []byte) (ValueTrimmed, int, error) {
 			var err error
 
 			// Parse the name.
-			if vk, n, err = parseNext(n, b); err != nil {
+			if vk, n, err = parseNext(n, depth+1, b); err != nil {
 				if err == errInvalidObjectEnd && vk.Value == nil {
 					setTrailingComma(&obj, len(obj.Members) > 0)
 					obj.AfterExtra = vk.BeforeExtra
@@ -106,7 +115,7 @@ func parseNextTrimmed(n int, b []byte) (ValueTrimmed, int, error) {
 			n++
 
 			// Parse the value.
-			if vv, n, err = parseNext(n, b); err != nil {
+			if vv, n, err = parseNext(n, depth+1, b); err != nil {
 				return &obj, n, err
 			}
 
@@ -130,12 +139,15 @@ func parseNextTrimmed(n int, b []byte) (ValueTrimmed, int, error) {
 
 	// Parse arrays.
 	case '[':
+		if depth >= maxNestingDepth {
+			return nil, n, errMaxDepth
+		}
 		n++
 		var arr Array
 		for {
 			var v Value
 			var err error
-			if v, n, err = parseNext(n, b); err != nil {
+			if v, n, err = parseNext(n, depth+1, b); err != nil {
 				if err == errInvalidArrayEnd && v.Value == nil {
 					setTrailingComma(&arr, len(arr.Elements) > 0)
 					arr.AfterExtra = v.BeforeExtra
@@ -178,7 +190,7 @@ func parseNextTrimmed(n int, b []byte) (ValueTrimmed, int, error) {
 				n++
 				lit := Literal(b[n0:n:n])
 				if !lit.IsValid() {
-					return nil, n0, fmt.Errorf("invalid literal: %s", lit)
+					return nil, n0, newInvalidLiteralError(lit)
 				}
 				return lit, n, nil
 			}
@@ -198,11 +210,19 @@ func parseNextTrimmed(n int, b []byte) (ValueTrimmed, int, error) {
 		case len(lit) == 0:
 			return nil, n0, newInvalidCharacterError(b[n0:], "at start of value")
 		case !lit.IsValid():
-			return nil, n0, fmt.Errorf("invalid literal: %s", lit)
+			return nil, n0, newInvalidLiteralError(lit)
 		default:
 			return lit, n, nil
 		}
 	}
+}
+
+func newInvalidLiteralError(lit Literal) error {
+	const maxLen = 100
+	if len(lit) > maxLen {
+		return fmt.Errorf("invalid literal: %s... (%d bytes)", lit[:maxLen], len(lit))
+	}
+	return fmt.Errorf("invalid literal: %s", lit)
 }
 
 var (
