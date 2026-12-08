@@ -49,6 +49,7 @@ func TestFind(t *testing.T) {
 		{"foo", nil},
 		{"/foo ", nil},
 		{"/foo/00", nil},
+		{"/foo/01", nil},
 		{"/////", nil},
 	}
 	for _, tt := range tests {
