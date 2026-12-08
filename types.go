@@ -91,7 +91,6 @@ package hujson
 import (
 	"bytes"
 	"encoding/json"
-	"fmt"
 	"iter"
 	"math"
 	"strconv"
@@ -140,7 +139,9 @@ type Value struct {
 // Clone returns a deep copy of the value.
 func (v Value) Clone() Value {
 	v.BeforeExtra = copyBytes(v.BeforeExtra)
-	v.Value = v.Value.clone()
+	if v.Value != nil {
+		v.Value = v.Value.clone()
+	}
 	v.AfterExtra = copyBytes(v.AfterExtra)
 	return v
 }
@@ -240,7 +241,8 @@ func String(v string) Literal {
 			case '"':
 				b = append(b, `\"`...)
 			default:
-				b = append(b, fmt.Sprintf(`\u%04x`, r)...)
+				const hex = "0123456789abcdef"
+				b = append(b, '\\', 'u', hex[(r>>12)&0xf], hex[(r>>8)&0xf], hex[(r>>4)&0xf], hex[r&0xf])
 			}
 		default:
 			b = append(b, arr[:utf8.EncodeRune(arr[:], r)]...)

@@ -7,6 +7,7 @@ package hujson
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"strconv"
@@ -36,6 +37,146 @@ import (
 // inserting or removing a number of consecutive members/elements.
 // Pointer caching may make this optimization unnecessary.
 
+const (
+	// maxPatchOps is the maximum number of operations permitted in a single
+	// JSON Patch document.
+	maxPatchOps = 10_000
+
+	// maxPatchCopyNodes is the maximum cumulative number of AST values that
+	// may be cloned by "copy" operations in a single Patch call.
+	maxPatchCopyNodes = 100_000
+
+	// maxPatchCopyBytes is the maximum cumulative byte size of literals and
+	// extras that may be cloned by "copy" operations in a single Patch call.
+	maxPatchCopyBytes = 10 << 20 // 10 MiB
+
+	// maxPatchWork is the maximum cumulative work budget (linear scans,
+	// slice shifts, comment copies, and value comparisons) permitted in a
+	// single Patch call.
+	maxPatchWork = 10_000_000
+)
+
+var (
+	errPatchTooManyOps = errors.New("exceeded max patch operations")
+	errPatchCopyLimit  = errors.New("exceeded max patch copy size")
+	errPatchWorkLimit  = errors.New("exceeded max patch work")
+)
+
+type patchState struct {
+	copiedNodes int
+	copiedBytes int
+	work        int
+}
+
+func (ps *patchState) chargeWork(n int) error {
+	if n < 0 || ps.work > maxPatchWork-n {
+		return errPatchWorkLimit
+	}
+	ps.work += n
+	return nil
+}
+
+func (ps *patchState) checkCopy(comp composite, idx int) error {
+	nodes := 0
+	nbytes := comp.beforeExtraAt(idx+0).leadingCommentsLen() + comp.beforeExtraAt(idx+1).trailingCommentsLen()
+	remBytes := maxPatchCopyBytes - ps.copiedBytes
+	if nbytes > remBytes {
+		return errPatchCopyLimit
+	}
+	if err := measureValueTrimmed(comp.getAt(idx), &nodes, &nbytes, maxPatchCopyNodes-ps.copiedNodes, remBytes); err != nil {
+		return err
+	}
+	if err := ps.chargeWork(nodes + nbytes/16); err != nil {
+		return err
+	}
+	ps.copiedNodes += nodes
+	ps.copiedBytes += nbytes
+	return nil
+}
+
+func measureValueTrimmed(v ValueTrimmed, nodes, nbytes *int, maxNodes, maxBytes int) error {
+	*nodes++
+	if *nodes > maxNodes {
+		return errPatchCopyLimit
+	}
+	switch v2 := v.(type) {
+	case Literal:
+		if len(v2) > maxBytes-*nbytes {
+			return errPatchCopyLimit
+		}
+		*nbytes += len(v2)
+	case composite:
+		if extra := len(*v2.afterExtra()); extra > maxBytes-*nbytes {
+			return errPatchCopyLimit
+		} else {
+			*nbytes += extra
+		}
+		for child := range v2.allValues() {
+			extra := len(child.BeforeExtra) + len(child.AfterExtra)
+			if extra > maxBytes-*nbytes {
+				return errPatchCopyLimit
+			}
+			*nbytes += extra
+			if err := measureValueTrimmed(child.Value, nodes, nbytes, maxNodes, maxBytes); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func checkDepth(ps *patchState, targetDepth int, v Value) error {
+	if targetDepth > maxNestingDepth {
+		return errMaxDepth
+	}
+	return checkValueDepth(ps, v.Value, maxNestingDepth-targetDepth)
+}
+
+func checkValueDepth(ps *patchState, v ValueTrimmed, limit int) error {
+	comp, ok := v.(composite)
+	if !ok {
+		return nil
+	}
+	if limit <= 0 {
+		return errMaxDepth
+	}
+	for child := range comp.allValues() {
+		if err := ps.chargeWork(1); err != nil {
+			return err
+		}
+		if err := checkValueDepth(ps, child.Value, limit-1); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func chargeValueWork(ps *patchState, v Value) error {
+	// equalValue clones, standardizes, packs, and JSON-unmarshals the entire
+	// subtree, so each node and byte is weighted higher than a simple scan.
+	if err := ps.chargeWork(32 + len(v.BeforeExtra) + len(v.AfterExtra)); err != nil {
+		return err
+	}
+	return chargeValueTrimmedWork(ps, v.Value)
+}
+
+func chargeValueTrimmedWork(ps *patchState, v ValueTrimmed) error {
+	switch v2 := v.(type) {
+	case Literal:
+		return ps.chargeWork(len(v2))
+	case composite:
+		if err := ps.chargeWork(len(*v2.afterExtra())); err != nil {
+			return err
+		}
+		for child := range v2.allValues() {
+			if err := chargeValueWork(ps, *child); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // Patch patches the value according to the provided patch file (per RFC 6902).
 // The patch file may be in the HuJSON format where comments around and within
 // a value being inserted are preserved. If the patch fails to fully apply,
@@ -49,17 +190,18 @@ func (v *Value) Patch(patch []byte) error {
 	if err != nil {
 		return err
 	}
+	var ps patchState
 	for i, op := range ops {
 		var err error
 		switch op.op {
 		case "add":
-			err = v.patchAdd(i, op)
+			err = v.patchAdd(i, op, &ps)
 		case "remove", "replace":
-			err = v.patchRemoveOrReplace(i, op)
+			err = v.patchRemoveOrReplace(i, op, &ps)
 		case "move", "copy":
-			err = v.patchMoveOrCopy(i, op)
+			err = v.patchMoveOrCopy(i, op, &ps)
 		case "test":
-			err = v.patchTest(i, op)
+			err = v.patchTest(i, op, &ps)
 		}
 		if err != nil {
 			return err
@@ -83,6 +225,9 @@ func parsePatch(patch []byte) ([]patchOperation, error) {
 	arr, ok := v.Value.(*Array)
 	if !ok {
 		return nil, fmt.Errorf("hujson: patch must be a JSON array")
+	}
+	if len(arr.Elements) > maxPatchOps {
+		return nil, fmt.Errorf("hujson: %w (got %d, limit %d)", errPatchTooManyOps, len(arr.Elements), maxPatchOps)
 	}
 	var ops []patchOperation
 	for i, e := range arr.Elements {
@@ -145,19 +290,28 @@ func parsePatch(patch []byte) ([]patchOperation, error) {
 	return ops, nil
 }
 
-func (v *Value) patchAdd(i int, op patchOperation) error {
-	s, err := v.find(findState{pointer: op.path})
+func (v *Value) patchAdd(i int, op patchOperation, ps *patchState) error {
+	s, err := v.find(findState{pointer: op.path, work: &ps.work})
 	if err != nil && (err != errNotFound || len(s.pointer) != s.offset) {
 		return fmt.Errorf("hujson: patch operation %d: %v", i, err)
 	}
 	if s.parent == nil {
+		if err := checkDepth(ps, 0, op.value); err != nil {
+			return fmt.Errorf("hujson: patch operation %d: %v", i, err)
+		}
 		*v = op.value // only occurs for root
 	} else {
 		switch comp := s.parent.(type) {
 		case *Object:
+			if err := checkDepth(ps, s.depth, op.value); err != nil {
+				return fmt.Errorf("hujson: patch operation %d: %v", i, err)
+			}
 			if s.idx < comp.length() {
 				replaceAt(comp, s.idx, op.value)
 			} else {
+				if err := ps.chargeWork(comp.length() - s.idx + 1); err != nil {
+					return fmt.Errorf("hujson: patch operation %d: %v", i, err)
+				}
 				insertAt(comp, s.idx, op.value)
 				comp.Members[s.idx].Name.Value = String(s.name)
 			}
@@ -172,19 +326,28 @@ func (v *Value) patchAdd(i int, op patchOperation) error {
 					return fmt.Errorf("hujson: patch operation %d: array index %s is greater than the array length", i, s.name)
 				}
 			}
+			if err := checkDepth(ps, s.depth, op.value); err != nil {
+				return fmt.Errorf("hujson: patch operation %d: %v", i, err)
+			}
+			if err := ps.chargeWork(comp.length() - s.idx + 1); err != nil {
+				return fmt.Errorf("hujson: patch operation %d: %v", i, err)
+			}
 			insertAt(comp, s.idx, op.value)
 		}
 	}
 	return nil
 }
 
-func (v *Value) patchRemoveOrReplace(i int, op patchOperation) error {
-	s, err := v.find(findState{pointer: op.path})
+func (v *Value) patchRemoveOrReplace(i int, op patchOperation, ps *patchState) error {
+	s, err := v.find(findState{pointer: op.path, work: &ps.work})
 	if err != nil {
 		return fmt.Errorf("hujson: patch operation %d: %v", i, err)
 	}
 	if s.parent == nil {
 		if op.op == "replace" {
+			if err := checkDepth(ps, 0, op.value); err != nil {
+				return fmt.Errorf("hujson: patch operation %d: %v", i, err)
+			}
 			*v = op.value
 			return nil
 		}
@@ -192,18 +355,25 @@ func (v *Value) patchRemoveOrReplace(i int, op patchOperation) error {
 	}
 	switch op.op {
 	case "remove":
+		commentWork := len(*s.parent.beforeExtraAt(s.idx + 0)) + len(*s.parent.beforeExtraAt(s.idx + 1))
+		if err := ps.chargeWork(s.parent.length() - s.idx + commentWork); err != nil {
+			return fmt.Errorf("hujson: patch operation %d: %v", i, err)
+		}
 		removeAt(s.parent, s.idx)
 	case "replace":
+		if err := checkDepth(ps, s.depth, op.value); err != nil {
+			return fmt.Errorf("hujson: patch operation %d: %v", i, err)
+		}
 		replaceAt(s.parent, s.idx, op.value)
 	}
 	return nil
 }
 
-func (v *Value) patchMoveOrCopy(i int, op patchOperation) error {
+func (v *Value) patchMoveOrCopy(i int, op patchOperation, ps *patchState) error {
 	if op.from == "" || (op.op == "move" && hasPathPrefix(op.path, op.from)) {
 		return fmt.Errorf("hujson: patch operation %d: cannot %s %q into %q", i, op.op, op.from, op.path)
 	}
-	sFrom, err := v.find(findState{pointer: op.from})
+	sFrom, err := v.find(findState{pointer: op.from, work: &ps.work})
 	if err != nil {
 		return fmt.Errorf("hujson: patch operation %d: %v", i, err)
 	}
@@ -211,21 +381,31 @@ func (v *Value) patchMoveOrCopy(i int, op patchOperation) error {
 	// we should simplify this as just a rename or replace.
 	switch op.op {
 	case "move":
+		commentWork := len(*sFrom.parent.beforeExtraAt(sFrom.idx + 0)) + len(*sFrom.parent.beforeExtraAt(sFrom.idx + 1))
+		if err := ps.chargeWork(sFrom.parent.length() - sFrom.idx + commentWork); err != nil {
+			return fmt.Errorf("hujson: patch operation %d: %v", i, err)
+		}
 		op.value = removeAt(sFrom.parent, sFrom.idx)
 	case "copy":
+		if err := ps.checkCopy(sFrom.parent, sFrom.idx); err != nil {
+			return fmt.Errorf("hujson: patch operation %d: %v", i, err)
+		}
 		op.value = copyAt(sFrom.parent, sFrom.idx)
 	}
-	return v.patchAdd(i, op)
+	return v.patchAdd(i, op, ps)
 }
 
-func (v *Value) patchTest(i int, op patchOperation) error {
-	s, err := v.find(findState{pointer: op.path})
+func (v *Value) patchTest(i int, op patchOperation, ps *patchState) error {
+	s, err := v.find(findState{pointer: op.path, work: &ps.work})
 	if err != nil {
 		return fmt.Errorf("hujson: patch operation %d: %v", i, err)
 	}
-	if !equalValue(*s.value, op.value) {
+	eq, err := equalValueWork(*s.value, op.value, ps)
+	if err != nil {
+		return fmt.Errorf("hujson: patch operation %d: %v", i, err)
+	}
+	if !eq {
 		return fmt.Errorf("hujson: patch operation %d: values differ at %q", i, op.path)
-
 	}
 	return nil
 }
@@ -239,7 +419,48 @@ func hasPathPrefix(s, prefix string) bool {
 	return false
 }
 
+func equalValueWork(x, y Value, ps *patchState) (bool, error) {
+	if eq, decided := equalValueFast(x, y); decided {
+		return eq, nil
+	}
+	if err := chargeValueWork(ps, x); err != nil {
+		return false, err
+	}
+	if err := chargeValueWork(ps, y); err != nil {
+		return false, err
+	}
+	return equalValue(x, y), nil
+}
+
+func equalValueFast(x, y Value) (eq, decided bool) {
+	if x.Value == nil || y.Value == nil {
+		return false, true
+	}
+	kx, ky := x.Value.Kind(), y.Value.Kind()
+	if kx != ky {
+		return false, true
+	}
+	switch kx {
+	case 'n', 'f', 't':
+		xl, xok := x.Value.(Literal)
+		yl, yok := y.Value.(Literal)
+		if xok && yok && bytes.Equal(xl, yl) && (string(xl) == "null" || string(xl) == "false" || string(xl) == "true") {
+			return true, true
+		}
+	case '[':
+		xa, xok := x.Value.(*Array)
+		ya, yok := y.Value.(*Array)
+		if xok && yok && len(xa.Elements) != len(ya.Elements) {
+			return false, true
+		}
+	}
+	return false, false
+}
+
 func equalValue(x, y Value) bool {
+	if eq, decided := equalValueFast(x, y); decided {
+		return eq
+	}
 	// TODO(dsnet): This definition of equality is both naive and slow.
 	//	* It fails to properly compare strings with invalid UTF-8.
 	//	* It fails to precisely compare integers beyond ±2⁵³.
@@ -416,6 +637,19 @@ func (b *Extra) injectTrailingComments(trailing Extra) {
 			*b = append(copyBytes(trailing), *b...)
 		}
 	}
+}
+
+// leadingCommentsLen reports the byte length that extractLeadingComments would copy.
+func (b Extra) leadingCommentsLen() int {
+	_, currStart := b.classifyComments()
+	blankLen := consumeWhitespace(b[currStart:])
+	return len(b) - (currStart + blankLen)
+}
+
+// trailingCommentsLen reports the byte length that extractTrailingcomments would copy.
+func (b Extra) trailingCommentsLen() int {
+	prevEnd, _ := b.classifyComments()
+	return prevEnd
 }
 
 // extractTrailingcomments extracts trailing comments from the top of b.

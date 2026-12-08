@@ -52,7 +52,19 @@ func Format(b []byte) ([]byte, error) {
 	return ast.Pack(), nil
 }
 
-const punchCardWidth = 80
+const (
+	punchCardWidth = 80
+
+	// maxAlignWidth is the maximum width from the start of an object member
+	// name to the start of its value that participates in column alignment.
+	// Rows wider than this break the alignment block so a single long key or
+	// comment cannot cause quadratic space expansion across neighboring rows.
+	maxAlignWidth = punchCardWidth
+
+	// maxIndentDepth is the maximum number of leading tab characters emitted
+	// by Format so deeply nested documents cannot cause excessive output size.
+	maxIndentDepth = 64
+)
 
 var (
 	newline        = []byte("\n")
@@ -61,6 +73,8 @@ var (
 	endlineMacOSX  = []byte("\n\r")
 	carriageReturn = []byte("\r")
 	space          = []byte(" ")
+	indentTabs     = bytes.Repeat([]byte{'\t'}, maxIndentDepth)
+	alignSpaces    = bytes.Repeat([]byte{' '}, maxAlignWidth)
 )
 
 // Format formats the value according to some opinionated heuristics for
@@ -83,7 +97,8 @@ func (v *Value) Format() {
 	v.alignObjectValues()
 	// Format trailing extra.
 	v.AfterExtra.format(0, formatOptions{})
-	v.AfterExtra = append(bytes.TrimRightFunc(v.AfterExtra, unicode.IsSpace), '\n') // always has exactly one trailing newline
+	trimmed := bytes.TrimRightFunc(v.AfterExtra, unicode.IsSpace)
+	v.AfterExtra = append(trimmed[:len(trimmed):len(trimmed)], '\n') // always has exactly one trailing newline
 
 	v.UpdateOffsets()
 }
@@ -446,10 +461,13 @@ func (b *Extra) format(depth int, opts formatOptions) {
 			}
 
 			// Check for longest common prefix.
-			for i := 0; i < len(line) && i < len(commonPrefix); i++ {
-				if line[i] != commonPrefix[i] {
-					commonPrefix = commonPrefix[:i]
-					continue
+			if len(line) < len(commonPrefix) {
+				commonPrefix = commonPrefix[:len(line)]
+			}
+			for j := 0; j < len(commonPrefix); j++ {
+				if line[j] != commonPrefix[j] {
+					commonPrefix = commonPrefix[:j]
+					break
 				}
 			}
 		}
@@ -500,30 +518,33 @@ func (b *Extra) format(depth int, opts formatOptions) {
 		out = append(out, ' ')
 	}
 
-	// Copy intermediate output to the receiver.
+	// Replace the receiver without mutating any aliased input slice.
+	// Preserve non-nilness of *b because nil vs non-nil Extra encodes
+	// trailing comma presence on the last value of a composite.
 	if !bytes.Equal(*b, out) {
-		*b = append((*b)[:0], out...)
+		if out == nil && *b != nil {
+			*b = []byte{}
+		} else {
+			*b = out
+		}
 	}
 }
 
 // alignObjectValues aligns object values by inserting spaces after the name
 // so that the values are aligned to the same column.
-//
-// It always returns true to be compatible with composite.rangeValues.
-func (v *Value) alignObjectValues() bool {
+// It reports whether v contains any internal newlines.
+func (v *Value) alignObjectValues() (hasNL bool) {
 	// TODO(dsnet): This is broken for non-monospace, non-narrow characters.
 	// This is hard to fix as even `go fmt` suffers from this problem.
 	// See https://golang.org/issue/8273.
-	if obj, ok := v.Value.(*Object); ok {
+	switch comp := v.Value.(type) {
+	case *Object:
 		type row struct {
 			extra  *Extra // pointer to extra after colon and before value
 			length int    // length from start of name to end of extra
 		}
 		var rows []row
 		alignRows := func() {
-			// TODO(dsnet): Should we break apart rows if the number of spaces
-			// to insert exceeds some threshold?
-
 			// Compute the maximum width.
 			var max int
 			for _, row := range rows {
@@ -533,65 +554,73 @@ func (v *Value) alignObjectValues() bool {
 			}
 			// Align every row up to that width.
 			for _, row := range rows {
-				for n := max - row.length; n > 0; n-- {
-					*row.extra = append(*row.extra, ' ')
+				if n := max - row.length; n > 0 {
+					*row.extra = appendSpaces(*row.extra, n)
 				}
 			}
 			// Reset the sequence of rows.
 			rows = rows[:0]
 		}
-		var indentSuffix []byte
-		for i := range obj.Members {
-			name := &obj.Members[i].Name
-			value := &obj.Members[i].Value
+		for i := range comp.Members {
+			name := &comp.Members[i].Name
+			value := &comp.Members[i].Value
+
+			// Recurse first so each subtree is visited once.
+			nameNL := name.alignObjectValues()
+			valueNL := value.alignObjectValues()
+
+			beforeNameNL := name.BeforeExtra.hasNewline()
+			afterNameNL := name.AfterExtra.hasNewline()
+			beforeValNL := value.BeforeExtra.hasNewline()
+			afterValNL := value.AfterExtra.hasNewline()
+			if beforeNameNL || nameNL || afterNameNL || beforeValNL || valueNL || afterValNL {
+				hasNL = true
+			}
 
 			// Whitespace right before name must have a newline and
 			// everything after the name until the comma cannot have newlines.
-			if !name.BeforeExtra.hasNewline() ||
-				name.hasNewline(false) ||
-				name.AfterExtra.hasNewline() ||
-				value.BeforeExtra.hasNewline() ||
-				value.hasNewline(false) ||
-				value.AfterExtra.hasNewline() {
+			if !beforeNameNL || nameNL || afterNameNL || beforeValNL || valueNL || afterValNL {
 				alignRows()
 				continue
 			}
 
-			// If there are multiple newlines or the indentSuffix mismatches,
-			// then this is the start of a new block or rows to align.
-			if bytes.Count(name.BeforeExtra, newline) > 1 || !bytes.HasSuffix(name.BeforeExtra, indentSuffix) {
-				alignRows() // flush the current block or rows
+			// Start a new alignment block when separated by a blank line.
+			if bytes.Count(name.BeforeExtra, newline) > 1 {
+				alignRows()
 			}
 
+			lit, ok := name.Value.(Literal)
+			if !ok {
+				alignRows()
+				continue
+			}
+			rowLen := len(lit) + len(name.AfterExtra) + len(":") + len(value.BeforeExtra)
+			if rowLen > maxAlignWidth {
+				alignRows()
+				continue
+			}
 			rows = append(rows, row{
 				extra:  &value.BeforeExtra,
-				length: len(name.Value.(Literal)) + len(name.AfterExtra) + len(":") + len(value.BeforeExtra),
+				length: rowLen,
 			})
 		}
 		alignRows()
-	}
-
-	// Recursively align all sub-objects.
-	if comp, ok := v.Value.(composite); ok {
-		for v2 := range comp.allValues() {
-			v2.alignObjectValues()
+		if comp.AfterExtra.hasNewline() {
+			hasNL = true
 		}
-	}
-	return true
-}
-
-func (v Value) hasNewline(checkTopLevelExtra bool) bool {
-	if checkTopLevelExtra && (v.BeforeExtra.hasNewline() || v.AfterExtra.hasNewline()) {
-		return true
-	}
-	if comp, ok := v.Value.(composite); ok {
-		for v := range comp.allValues() {
-			if v.hasNewline(true) {
-				return true
+	case *Array:
+		for i := range comp.Elements {
+			elem := &comp.Elements[i]
+			elemNL := elem.alignObjectValues()
+			if elem.BeforeExtra.hasNewline() || elemNL || elem.AfterExtra.hasNewline() {
+				hasNL = true
 			}
 		}
+		if comp.AfterExtra.hasNewline() {
+			hasNL = true
+		}
 	}
-	return false
+	return hasNL
 }
 
 func (b Extra) hasNewline() bool {
@@ -599,8 +628,20 @@ func (b Extra) hasNewline() bool {
 }
 
 func appendIndent(b []byte, n int) []byte {
-	for i := 0; i < n; i++ {
-		b = append(b, '\t')
+	if n <= 0 {
+		return b
+	}
+	if n > maxIndentDepth {
+		n = maxIndentDepth
+	}
+	return append(b, indentTabs[:n]...)
+}
+
+func appendSpaces(b []byte, n int) []byte {
+	for n > 0 {
+		k := min(n, len(alignSpaces))
+		b = append(b, alignSpaces[:k]...)
+		n -= k
 	}
 	return b
 }
