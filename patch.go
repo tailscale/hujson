@@ -200,7 +200,10 @@ func (v *Value) patchRemoveOrReplace(i int, op patchOperation) error {
 }
 
 func (v *Value) patchMoveOrCopy(i int, op patchOperation) error {
-	if op.from == "" || (op.op == "move" && hasPathPrefix(op.path, op.from)) {
+	// RFC 6902 allows "copy" to take the whole document as its source
+	// (an empty "from" pointer). Moving the root is rejected because the
+	// root value cannot be removed.
+	if (op.from == "" && op.op == "move") || (op.op == "move" && hasPathPrefix(op.path, op.from)) {
 		return fmt.Errorf("hujson: patch operation %d: cannot %s %q into %q", i, op.op, op.from, op.path)
 	}
 	sFrom, err := v.find(findState{pointer: op.from})
@@ -213,7 +216,13 @@ func (v *Value) patchMoveOrCopy(i int, op patchOperation) error {
 	case "move":
 		op.value = removeAt(sFrom.parent, sFrom.idx)
 	case "copy":
-		op.value = copyAt(sFrom.parent, sFrom.idx)
+		if sFrom.parent == nil {
+			// Copying the root: clone the whole document, including the
+			// comments before and after the root value.
+			op.value = v.Clone()
+		} else {
+			op.value = copyAt(sFrom.parent, sFrom.idx)
+		}
 	}
 	return v.patchAdd(i, op)
 }
