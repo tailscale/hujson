@@ -260,9 +260,9 @@ var testdataPatch = []struct {
 	patch:   `[{"op":"move","from":"","path":"z"}]`,
 	wantErr: errors.New(`hujson: patch operation 0: cannot move "" into "z"`),
 }, {
-	in:      "{}",
-	patch:   `[{"op":"copy","from":"","path":"/noexist"}]`,
-	wantErr: errors.New(`hujson: patch operation 0: cannot copy "" into "/noexist"`),
+	in:    "{}",
+	patch: `[{"op":"copy","from":"","path":"/noexist"}]`,
+	want:  `{"noexist":{}}`,
 }, {
 	in:      `"` + "\xff" + `"`,
 	patch:   `[{ "op": "test", "path": "", "value": "` + "\ufffd" + `" }]`,
@@ -543,6 +543,34 @@ var testdataPatch = []struct {
 	patch:   `[{ "op": "add", "path": "/5", "value": 3 }]`,
 	want:    `[1,2]`,
 	wantErr: errors.New(`hujson: patch operation 0: array index 5 is greater than the array length`),
+}, {
+	// Copying the document root into an object member.
+	in:    `{"a":1}`,
+	patch: `[{ "op": "copy", "from": "", "path": "/b" }]`,
+	want:  `{"a":1,"b":{"a":1}}`,
+}, {
+	// Copying the document root into an array.
+	in:    `[1,2]`,
+	patch: `[{ "op": "copy", "from": "", "path": "/-" }]`,
+	want:  `[1,2,[1,2]]`,
+}, {
+	// Copying the document root onto itself replaces it with an equal value.
+	in:    `{"a":[1,2]}`,
+	patch: `[{ "op": "copy", "from": "", "path": "" }]`,
+	want:  `{"a":[1,2]}`,
+}, {
+	// A copy of the root is independent of later operations on the original.
+	in: `{"a":{"b":1}}`,
+	patch: `[
+		{ "op": "copy", "from": "", "path": "/c" },
+		{ "op": "replace", "path": "/a/b", "value": 2 }
+	]`,
+	want: `{"a":{"b":2},"c":{"a":{"b":1}}}`,
+}, {
+	// Moving the document root is still an error.
+	in:      `{"a":1}`,
+	patch:   `[{ "op": "move", "from": "", "path": "/b" }]`,
+	wantErr: errors.New(`hujson: patch operation 0: cannot move "" into "/b"`),
 }}
 
 func TestPatch(t *testing.T) {
