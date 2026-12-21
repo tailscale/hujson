@@ -562,8 +562,5 @@ func (b Extra) IsValid() bool {
 }
 
 func copyBytes(b []byte) []byte {
-	if b == nil {
-		return nil
-	}
-	return append([]byte(nil), b...)
+	return bytes.Clone(b)
 }
