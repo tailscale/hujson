@@ -524,6 +524,37 @@ BlockComment
 }, {
 	in:   "{}\n// line1\n// line2",
 	want: "{}\n// line1\n// line2",
+}, {
+	// Unpaired surrogates have no UTF-8 form, so keep the string as is.
+	in:   `"\ud83d"`,
+	want: `"\ud83d"`,
+}, {
+	in:   `"\uDE00"`,
+	want: `"\uDE00"`,
+}, {
+	in:   `"\ude00\ud83d"`,
+	want: `"\ude00\ud83d"`,
+}, {
+	in:   `"\ud83d\ud83d\ude00"`,
+	want: `"\ud83d\ud83d\ude00"`,
+}, {
+	in:   `"\ud83d\ude00\ude00"`,
+	want: `"\ud83d\ude00\ude00"`,
+}, {
+	in:   `"\\\ud83d\\ude00"`,
+	want: `"\\\ud83d\\ude00"`,
+}, {
+	in:   `{"\ud800":"\u0061","\ud801":["\udfff"]}`,
+	want: `{"\ud800": "a", "\ud801": ["\udfff"]}`,
+}, {
+	in:   `"\uD83D\ude00\u0041\/"`,
+	want: `"😀A/"`,
+}, {
+	in:   `"\ufffd\u0041"`,
+	want: "\"\ufffdA\"",
+}, {
+	in:   `"\\ud83d\u0041"`,
+	want: `"\\ud83dA"`,
 }}
 
 func TestFormat(t *testing.T) {

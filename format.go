@@ -6,7 +6,9 @@ package hujson
 
 import (
 	"bytes"
+	"strconv"
 	"unicode"
+	"unicode/utf16"
 )
 
 // Standardize strips any features specific to HuJSON from b,
@@ -113,8 +115,9 @@ func (v *Value) Format() {
 func (v *Value) normalize() bool {
 	switch v2 := v.Value.(type) {
 	case Literal:
-		// Normalize string if there are escape characters.
-		if v2.Kind() == '"' && bytes.IndexByte(v2, '\\') >= 0 {
+		// Normalize string if there are escape characters,
+		// unless that would replace an unpaired surrogate with U+FFFD.
+		if v2.Kind() == '"' && bytes.IndexByte(v2, '\\') >= 0 && !hasUnpairedSurrogate(v2) {
 			v.Value = String(v2.String())
 		}
 	case composite:
@@ -141,6 +144,37 @@ func (v *Value) normalize() bool {
 		}
 	}
 	return true
+}
+
+// hasUnpairedSurrogate reports whether the JSON string b has an escaped
+// surrogate (e.g., "\ud83d") that is not part of a valid pair.
+func hasUnpairedSurrogate(b Literal) bool {
+	for i := 0; i < len(b); i++ {
+		if b[i] != '\\' {
+			continue
+		}
+		if r := parseUnicodeEscape(b[i:]); utf16.IsSurrogate(r) {
+			i += len(`\uXXXX`)
+			if utf16.DecodeRune(r, parseUnicodeEscape(b[i:])) == unicode.ReplacementChar {
+				return true
+			}
+		}
+		i++ // skip the escaped character, which may be a backslash
+	}
+	return false
+}
+
+// parseUnicodeEscape parses the \uXXXX escape at the start of b.
+// It returns -1 if there is none.
+func parseUnicodeEscape(b []byte) rune {
+	if len(b) < len(`\uXXXX`) || b[0] != '\\' || b[1] != 'u' {
+		return -1
+	}
+	n, err := strconv.ParseUint(string(b[2:6]), 16, 16)
+	if err != nil {
+		return -1
+	}
+	return rune(n)
 }
 
 // lineStats carries statistics about a sequence of lines.
