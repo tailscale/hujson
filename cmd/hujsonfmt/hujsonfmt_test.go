@@ -122,3 +122,34 @@ func TestProcessFile(t *testing.T) {
 		}
 	}
 }
+
+func TestProcessFileStdoutError(t *testing.T) {
+	filename := filepath.Join(t.TempDir(), "settings.hujson")
+	if err := os.WriteFile(filename, []byte(`{"a":1}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// A read-only descriptor makes stdout writes fail without /dev/full.
+	readOnly, err := os.Open(filename)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer readOnly.Close()
+	oldStdout := os.Stdout
+	oldDiff, oldList, oldWrite := *diff, *list, *write
+	t.Cleanup(func() {
+		os.Stdout = oldStdout
+		*diff, *list, *write = oldDiff, oldList, oldWrite
+	})
+	os.Stdout = readOnly
+	*write = false
+
+	for _, mode := range []string{"format", "list", "diff"} {
+		t.Run(mode, func(t *testing.T) {
+			*diff, *list = mode == "diff", mode == "list"
+			if err := processFile(nil, filename, nil); err == nil {
+				t.Fatal("processFile succeeded despite a stdout write error")
+			}
+		})
+	}
+}
