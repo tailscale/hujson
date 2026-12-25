@@ -117,10 +117,11 @@ func processFile(info fs.FileInfo, filename string, in io.Reader) error {
 
 	switch {
 	case *diff:
-		printDiff(filename, src, output)
+		return printDiff(filename, src, output)
 	case *list:
 		if !bytes.Equal(src, output) {
-			fmt.Println(filename)
+			_, err = fmt.Println(filename)
+			return err
 		}
 	case *write:
 		if !bytes.Equal(src, output) {
@@ -130,7 +131,8 @@ func processFile(info fs.FileInfo, filename string, in io.Reader) error {
 			}
 		}
 	default:
-		fmt.Print(string(output))
+		_, err = os.Stdout.Write(output)
+		return err
 	}
 
 	return nil
@@ -172,7 +174,7 @@ func processSrc(src []byte) ([]byte, error) {
 	return r, nil
 }
 
-func printDiff(filename string, src, modified []byte) {
+func printDiff(filename string, src, modified []byte) error {
 	origFile := filename + ".orig"
 	old := string(src)
 	new := string(modified)
@@ -184,11 +186,11 @@ func printDiff(filename string, src, modified []byte) {
 	)
 
 	if diff == "" {
-		return
+		return nil
 	}
 
-	fmt.Printf("diff %s %s\n", origFile, filename)
-	fmt.Println(diff)
+	_, err := fmt.Printf("diff %s %s\n%s\n", origFile, filename, diff)
+	return err
 }
 
 func writeFile(info fs.FileInfo, filename string, src, data []byte) error {
